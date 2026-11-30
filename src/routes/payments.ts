@@ -150,6 +150,13 @@ export const payments = new Hono<AppEnv>()
     try {
       const result = await verifyAndSettle(prisma, env, reference);
 
+      // What a receipt needs: when and how it was paid. Read after settling, so a payment
+      // that was just confirmed shows its paid time.
+      const settled = await prisma.payment.findFirst({
+        where: { reference, order: { userId: user.id } },
+        select: { reference: true, amount: true, status: true, channel: true, paidAt: true },
+      });
+
       return c.json({
         paymentStatus: result.paymentStatus,
         message:
@@ -161,6 +168,15 @@ export const payments = new Hono<AppEnv>()
               id: result.order.id,
               reference: formatOrderNumber(result.order.orderNumber),
               status: result.order.status,
+            }
+          : null,
+        payment: settled
+          ? {
+              reference: settled.reference,
+              amount: Number(settled.amount),
+              status: settled.status,
+              channel: settled.channel ?? null,
+              paidAt: settled.paidAt ?? null,
             }
           : null,
       });
