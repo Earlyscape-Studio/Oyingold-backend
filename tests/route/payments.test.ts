@@ -213,6 +213,37 @@ describe("POST /payments/:reference/verify", () => {
     expect(JSON.stringify(body)).not.toContain("needsAttention");
   });
 
+  it("includes the payment details a receipt needs", async () => {
+    mockAsAuthedUser();
+    mockPrisma.payment.findFirst
+      .mockResolvedValueOnce({ id: "pay1" })
+      .mockResolvedValueOnce({
+        reference: "OG42-ABC",
+        amount: "22950",
+        status: "PAID",
+        channel: "card",
+        paidAt: new Date("2026-11-20T10:15:00.000Z"),
+        gatewayReference: "SECRET-GATEWAY-REF",
+      });
+    vi.mocked(verifyAndSettle).mockResolvedValueOnce({
+      outcome: "paid",
+      paymentStatus: "PAID",
+      order: { id: "o1", orderNumber: 42, status: "UNFULFILLED", needsAttention: false },
+    });
+
+    const body = await (await call("/OG42-ABC/verify")).json();
+
+    expect(body.payment).toEqual({
+      reference: "OG42-ABC",
+      amount: 22950,
+      status: "PAID",
+      channel: "card",
+      paidAt: "2026-11-20T10:15:00.000Z",
+    });
+    // Only what the receipt needs: gateway internals stay on the server.
+    expect(JSON.stringify(body)).not.toContain("SECRET-GATEWAY-REF");
+  });
+
   it("explains an amount mismatch to the customer", async () => {
     mockAsAuthedUser();
     mockPrisma.payment.findFirst.mockResolvedValueOnce({ id: "pay1" });
