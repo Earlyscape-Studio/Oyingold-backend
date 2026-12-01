@@ -6,6 +6,7 @@ const mockPrisma = {
   user: { findUnique: vi.fn() },
   order: { findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
   productVariant: { update: vi.fn() },
+  couponRedemption: { updateMany: vi.fn() },
   $transaction: vi.fn(async (fn: any) => fn(mockPrisma)),
 };
 const mockSupabase = { auth: { getUser: vi.fn() } };
@@ -198,6 +199,29 @@ describe("PATCH /orders/:id/status", () => {
       where: { id: "v2" },
       data: { stockLevel: { increment: 5 } },
     });
+  });
+
+  it("gives the coupon use back when an order is cancelled, and not on other status changes", async () => {
+    mockAsAdmin();
+    mockPrisma.order.findUnique.mockResolvedValueOnce({ status: "UNFULFILLED", items });
+    mockPrisma.order.updateMany.mockResolvedValueOnce({ count: 0 });
+    mockPrisma.order.update.mockResolvedValueOnce({ id: "o1", status: "CANCELLED" });
+
+    await patch({ status: "CANCELLED" });
+
+    expect(mockPrisma.couponRedemption.updateMany).toHaveBeenCalledWith({
+      where: { orderId: "o1", releasedAt: null },
+      data: { releasedAt: expect.any(Date) },
+    });
+
+    mockPrisma.couponRedemption.updateMany.mockClear();
+    mockAsAdmin();
+    mockPrisma.order.findUnique.mockResolvedValueOnce({ status: "UNFULFILLED", items });
+    mockPrisma.order.update.mockResolvedValueOnce({ id: "o1", status: "PROCESSING" });
+
+    await patch({ status: "PROCESSING" });
+
+    expect(mockPrisma.couponRedemption.updateMany).not.toHaveBeenCalled();
   });
 
   it("restores nothing when no stock was deducted (unpaid card order, or one from before checkout)", async () => {
