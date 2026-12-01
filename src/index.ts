@@ -20,6 +20,8 @@ import type {AppEnv} from "@/types/hono.js";
 import {me} from "@/routes/me.js";
 import {adminUsers} from "@/routes/admin-users.js";
 import {wishlist} from "@/routes/wishlist.js";
+import {adminCoupons} from "@/routes/admin-coupons.js";
+import {adminSettings} from "@/routes/admin-settings.js";
 
 const app = new Hono<AppEnv>();
 
@@ -60,6 +62,8 @@ app.route("/webhooks", webhooks)
 app.route("/me", me)
 app.route("/wishlist", wishlist)
 app.route("/admin/users", adminUsers)
+app.route("/admin/coupons", adminCoupons)
+app.route("/admin/settings", adminSettings)
 
 
 app.route("/health", health);

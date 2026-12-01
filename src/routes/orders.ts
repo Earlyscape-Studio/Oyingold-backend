@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import type {AppEnv} from "@/types/hono.js";
 import { requireAdmin } from "@/middlewares/require-admin.js";
 import { stockUnitsForLine, type PricingType } from "@/utils/pricing.js";
+import { releaseRedemptionForOrder } from "@/utils/discounts.js";
 
 const VALID_STATUSES = [
   "PENDING_PAYMENT",
@@ -215,6 +216,9 @@ export const orders = new Hono<AppEnv>()
                 });
               }
             }
+
+            // The cancelled order no longer uses up its coupon.
+            await releaseRedemptionForOrder(tx, id as string);
 
             return tx.order.update({ where: { id }, data, include });
           })

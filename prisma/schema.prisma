@@ -42,6 +42,11 @@ enum CheckoutMode {
   STANDARD
 }
 
+enum DiscountType {
+  PERCENT // value is a percentage, e.g. 10 = 10% off
+  FIXED   // value is a naira amount, e.g. 2000 = N2,000 off
+}
+
 enum OrderStatus {
   PENDING_PAYMENT
   UNFULFILLED
@@ -64,6 +69,7 @@ model User {
   cart      Cart?
   addresses Address[]
   wishlist  WishlistItem[]
+  couponRedemptions CouponRedemption[]
 }
 
 model Address {
@@ -181,6 +187,13 @@ model Order {
 
   trackingNumber String?
 
+  // What produced Order.discount, if anything. At most one discount applies per order:
+  // either a typed coupon code or the automatic first-order discount.
+  // couponCode is a snapshot, so the order still reads correctly if the coupon is edited or deleted.
+  couponId                   String?
+  couponCode                 String?
+  firstOrderDiscountApplied  Boolean @default(false)
+
   // Snapshot of the delivery address at checkout:
   // { fullName, phone, street, city, state, country, zipCode? }
   shippingAddress Json?
@@ -200,9 +213,12 @@ model Order {
   user       User        @relation(fields: [userId], references: [id])
   items      OrderItem[]
   payments   Payment[]
+  coupon     Coupon?     @relation(fields: [couponId], references: [id], onDelete: SetNull)
+  couponRedemption CouponRedemption?
 
   @@index([userId])
   @@index([needsAttention])
+  @@index([couponId])
 }
 
 model OrderItem {
@@ -284,4 +300,68 @@ model WebhookEvent {
   error       String?
 
   @@index([reference])
+}
+
+// A discount code the customer types in the cart. Managed by admins.
+// Codes are stored upper-case and matched case-insensitively by uppercasing the input.
+model Coupon {
+  id          String       @id @default(uuid())
+  code        String       @unique
+  description String?      // internal note for admins, e.g. "Black Friday 2026"
+  type        DiscountType
+  value       Decimal      @db.Decimal(12, 2) // percent (0-100) or naira amount, depending on type
+
+  maxDiscount Decimal?     @db.Decimal(12, 2) // cap in naira; mainly for PERCENT coupons
+  minSubtotal Decimal?     @db.Decimal(12, 2) // order subtotal needed to use the coupon
+
+  startsAt    DateTime?    // null = valid immediately
+  expiresAt   DateTime?    // null = never expires
+
+  usageLimit    Int?       // total redemptions allowed across all customers; null = unlimited
+  perUserLimit  Int?       @default(1) // redemptions allowed per customer; null = unlimited
+  firstOrderOnly Boolean   @default(false) // only customers with no earlier order can use it
+
+  isActive    Boolean      @default(true)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  orders      Order[]
+  redemptions CouponRedemption[]
+
+  @@index([isActive])
+}
+
+// One row per order that used a coupon. Counting rows where releasedAt is null gives the
+// live usage numbers. releasedAt is set when the order is cancelled or its payment fails,
+// so a coupon use is given back exactly once. orderId is unique: one coupon per order.
+model CouponRedemption {
+  id         String    @id @default(uuid())
+  couponId   String
+  userId     String
+  orderId    String    @unique
+  createdAt  DateTime  @default(now())
+  releasedAt DateTime?
+
+  coupon     Coupon    @relation(fields: [couponId], references: [id], onDelete: Cascade)
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  order      Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([couponId, releasedAt])
+  @@index([userId, couponId])
+}
+
+// Single-row table (id is always "default") holding store-wide settings the admin can edit.
+// For now that is the automatic first-order discount: no code needed, applied at checkout to a
+// customer's first order. It starts switched off with a 10% preset, so nothing changes until an
+// admin turns it on, and the client can change type, value, cap and minimum at any time.
+model StoreSettings {
+  id String @id @default("default")
+
+  firstOrderDiscountEnabled     Boolean      @default(false)
+  firstOrderDiscountType        DiscountType @default(PERCENT)
+  firstOrderDiscountValue       Decimal      @default(10) @db.Decimal(12, 2)
+  firstOrderDiscountMax         Decimal?     @db.Decimal(12, 2)
+  firstOrderDiscountMinSubtotal Decimal?     @db.Decimal(12, 2)
+
+  updatedAt DateTime @updatedAt
 }
