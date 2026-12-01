@@ -61,11 +61,37 @@ export function calculateShippingFeeKobo(
   return toKobo(envNumber(env.FLAT_SHIPPING_FEE));
 }
 
+export type DiscountRule = {
+  type: "PERCENT" | "FIXED";
+  // PERCENT: 0-100 (10 = 10% off). FIXED: naira amount (2000 = N2,000 off).
+  value: number;
+  // Cap in naira. Mainly for PERCENT rules ("10% off, up to N5,000").
+  maxDiscount?: number | null;
+};
+
 /**
- * Discount in kobo. Placeholder: none yet (first-order discount comes later).
+ * Discount in kobo for one rule, never more than the subtotal. Shipping and the
+ * card fee are not discounted. Coupons and the first-order discount both use this,
+ * so the maths lives in one place.
  */
-export function calculateDiscountKobo(): number {
-  return 0;
+export function calculateDiscountKobo(
+  rule: DiscountRule | null | undefined,
+  subtotalKobo: number
+): number {
+  if (!rule || subtotalKobo <= 0) return 0;
+
+  const value = Number(rule.value);
+  if (!Number.isFinite(value) || value <= 0) return 0;
+
+  let discountKobo =
+    rule.type === "PERCENT"
+      ? Math.round((subtotalKobo * Math.min(value, 100)) / 100)
+      : toKobo(value);
+
+  const cap = rule.maxDiscount == null ? 0 : Number(rule.maxDiscount);
+  if (Number.isFinite(cap) && cap > 0) discountKobo = Math.min(discountKobo, toKobo(cap));
+
+  return Math.min(discountKobo, subtotalKobo);
 }
 
 /**
@@ -105,12 +131,14 @@ export function buildTotals(input: {
   env: PricingEnv;
   // The delivery quote for this order, if one was fetched; otherwise the flat fee applies.
   shippingFeeKobo?: number;
+  // Already worked out with calculateDiscountKobo (see utils/discounts.ts); defaults to none.
+  discountKobo?: number;
 }): Totals {
   const { subtotalKobo, paymentMethod, state, env } = input;
 
   const shippingKobo =
     input.shippingFeeKobo ?? calculateShippingFeeKobo(env, { state, subtotalKobo });
-  const discountKobo = Math.min(calculateDiscountKobo(), subtotalKobo);
+  const discountKobo = Math.max(0, Math.min(input.discountKobo ?? 0, subtotalKobo));
 
   // The card fee is charged on what the customer would otherwise pay.
   const baseKobo = subtotalKobo + shippingKobo - discountKobo;

@@ -55,6 +55,9 @@ type OrderRow = {
   shippingFee: unknown;
   paymentFee: unknown;
   discount: unknown;
+  // Optional: orders from before coupons existed (and older callers) don't have them.
+  couponCode?: string | null;
+  firstOrderDiscountApplied?: boolean | null;
   paymentMethod: "CARD" | "COD";
   contactEmail: string | null;
   contactPhone: string | null;
@@ -80,6 +83,17 @@ function money(value: unknown): number {
   return value == null ? 0 : Number(value);
 }
 
+// What produced the discount on an order, in words the customer and the receipt can show.
+// A coupon is shown by its code; the automatic first-order discount by name.
+export function discountLabelFor(order: {
+  couponCode?: string | null;
+  firstOrderDiscountApplied?: boolean | null;
+}): string | null {
+  if (order.couponCode) return order.couponCode;
+  if (order.firstOrderDiscountApplied) return "First order discount";
+  return null;
+}
+
 export function presentOrder(order: OrderRow) {
   return {
     id: order.id,
@@ -92,6 +106,9 @@ export function presentOrder(order: OrderRow) {
     shippingFee: money(order.shippingFee),
     paymentFee: money(order.paymentFee),
     discount: money(order.discount),
+    couponCode: order.couponCode ?? null,
+    firstOrderDiscount: order.firstOrderDiscountApplied ?? false,
+    discountLabel: discountLabelFor(order),
     paymentMethod: order.paymentMethod ?? "CARD",
     contact: {
       email: order.contactEmail ?? null,

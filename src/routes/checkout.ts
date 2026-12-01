@@ -6,6 +6,13 @@ import { makePaymentReference } from "@/utils/payments.js";
 import { resolveShippingFeeKobo, type FezEnv } from "@/utils/fez.js";
 import { isLgaOfState, isNigerianState } from "@/data/nigeria-locations.js";
 import {
+  CouponUnavailableError,
+  prepareDiscountContext,
+  redeemCoupon,
+  releaseUnpaidCardRedemptions,
+  resolveDiscount,
+} from "@/utils/discounts.js";
+import {
   buildTotals,
   stockUnitsForLine,
   toKobo,
@@ -32,6 +39,8 @@ type CheckoutInput = {
   };
   notes: string | null;
   saveAddress: boolean;
+  // The coupon code the customer typed, as sent (normalised later); null when none.
+  couponCode: string | null;
 };
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -128,6 +137,11 @@ function parseBody(
     return { error: "notes must be a string of at most 1000 characters" };
   }
 
+  const couponCode = optionalStr(b.couponCode, 50);
+  if (couponCode === undefined) {
+    return { error: "couponCode must be a string of at most 50 characters" };
+  }
+
   return {
     value: {
       paymentMethod: b.paymentMethod,
@@ -145,6 +159,7 @@ function parseBody(
       },
       notes,
       saveAddress: b.saveAddress === true,
+      couponCode,
     },
   };
 }
@@ -249,11 +264,36 @@ export const checkout = new Hono<AppEnv>()
     // The same delivery fee applies to both payment methods, so Fez is asked once.
     const shippingFeeKobo = await resolveShippingFeeKobo(env, state);
 
+    // Settings, the customer's order history and the coupon are read once for both methods.
+    // An optional ?coupon=CODE shows what that code would do; a bad code isn't an error here,
+    // it comes back in discounts.<method>.couponError so the cart can show the reason.
+    const discountContext = await prepareDiscountContext(prisma, {
+      userId: user.id,
+      couponCode: c.req.query("coupon"),
+    });
+    const card = resolveDiscount(discountContext, { subtotalKobo, paymentMethod: "CARD" });
+    const cod = resolveDiscount(discountContext, { subtotalKobo, paymentMethod: "COD" });
+
     return c.json({
       quotes: {
-        CARD: buildTotals({ subtotalKobo, paymentMethod: "CARD", state, env, shippingFeeKobo }),
-        COD: buildTotals({ subtotalKobo, paymentMethod: "COD", state, env, shippingFeeKobo }),
+        CARD: buildTotals({
+          subtotalKobo,
+          paymentMethod: "CARD",
+          state,
+          env,
+          shippingFeeKobo,
+          discountKobo: card.discountKobo,
+        }),
+        COD: buildTotals({
+          subtotalKobo,
+          paymentMethod: "COD",
+          state,
+          env,
+          shippingFeeKobo,
+          discountKobo: cod.discountKobo,
+        }),
       },
+      discounts: { CARD: card.info, COD: cod.info },
     });
   })
   .post("/", requireAuth, async (c) => {
@@ -301,12 +341,35 @@ export const checkout = new Hono<AppEnv>()
     );
   }
 
+  // The server decides the discount; the client only says which code it typed. If that code
+  // doesn't work the order is refused rather than quietly charged at full price.
+  const discountContext = await prepareDiscountContext(prisma, {
+    userId: user.id,
+    couponCode: input.couponCode,
+  });
+  const discount = resolveDiscount(discountContext, {
+    subtotalKobo,
+    paymentMethod: input.paymentMethod,
+  });
+
+  if (discount.couponError) {
+    return c.json(
+      {
+        error: discount.couponError.message,
+        code: "COUPON_INVALID",
+        reason: discount.couponError.reason,
+      },
+      400
+    );
+  }
+
   const totals = buildTotals({
     subtotalKobo,
     paymentMethod: input.paymentMethod,
     state: input.shippingAddress.state,
     env,
     shippingFeeKobo: await resolveShippingFeeKobo(env, input.shippingAddress.state),
+    discountKobo: discount.discountKobo,
   });
 
   const orderData = {
@@ -316,6 +379,9 @@ export const checkout = new Hono<AppEnv>()
     shippingFee: totals.shippingFee,
     paymentFee: totals.paymentFee,
     discount: totals.discount,
+    couponId: discount.couponId,
+    couponCode: discount.couponCode,
+    firstOrderDiscountApplied: discount.firstOrderApplied,
     totalAmount: totals.total,
     contactEmail: input.contact.email,
     contactPhone: input.contact.phone,
@@ -348,6 +414,14 @@ export const checkout = new Hono<AppEnv>()
           include: CUSTOMER_ORDER_INCLUDE,
         });
 
+        if (discount.couponId) {
+          await redeemCoupon(tx, {
+            couponId: discount.couponId,
+            userId: user.id,
+            orderId: created.id,
+          });
+        }
+
         await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
         return created;
       });
@@ -361,6 +435,8 @@ export const checkout = new Hono<AppEnv>()
         // behind (closed the popup, changed their mind). They hold no stock, so
         // there is nothing to put back. If one of them is paid in the meantime
         // the payment is flagged for an admin instead of being lost.
+        // Their coupon uses are given back first, while those orders are still pending.
+        await releaseUnpaidCardRedemptions(tx, user.id);
         await tx.order.updateMany({
           where: { userId: user.id, paymentMethod: "CARD", status: "PENDING_PAYMENT" },
           data: { status: "CANCELLED" },
@@ -370,6 +446,14 @@ export const checkout = new Hono<AppEnv>()
           data: { ...orderData, status: "PENDING_PAYMENT" },
           include: CUSTOMER_ORDER_INCLUDE,
         });
+
+        if (discount.couponId) {
+          await redeemCoupon(tx, {
+            couponId: discount.couponId,
+            userId: user.id,
+            orderId: created.id,
+          });
+        }
 
         const createdPayment = await tx.payment.create({
           data: {
@@ -394,6 +478,12 @@ export const checkout = new Hono<AppEnv>()
       };
     }
   } catch (error) {
+    if (error instanceof CouponUnavailableError) {
+      return c.json(
+        { error: error.message, code: "COUPON_INVALID", reason: error.reason },
+        409
+      );
+    }
     if (error instanceof OutOfStockError) {
       return c.json(
         {

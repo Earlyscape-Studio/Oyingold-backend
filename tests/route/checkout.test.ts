@@ -17,13 +17,53 @@ const mockTx = {
   cartItem: {
     deleteMany: vi.fn(),
   },
+  coupon: { findUnique: vi.fn() },
+  couponRedemption: {
+    count: vi.fn(async () => 0),
+    create: vi.fn(),
+    updateMany: vi.fn(),
+  },
+  $queryRaw: vi.fn(),
 };
 
+// Defaults describe a returning customer with no coupon and the first-order discount switched off,
+// so the older tests price exactly as before. Tests that exercise discounts override these.
 const mockPrisma = {
   user: { findUnique: vi.fn() },
   cart: { findUnique: vi.fn() },
   address: { create: vi.fn() },
+  // Typed as returning anything, so tests can hand back a settings row or a coupon, not just null.
+  storeSettings: { findUnique: vi.fn(async (): Promise<unknown> => null) },
+  order: { count: vi.fn(async () => 1) },
+  coupon: { findUnique: vi.fn(async (): Promise<unknown> => null) },
+  couponRedemption: { count: vi.fn(async () => 0) },
   $transaction: vi.fn(async (fn: any) => fn(mockTx)),
+};
+
+function aCoupon(overrides: any = {}) {
+  return {
+    id: "c1",
+    code: "SAVE10",
+    type: "PERCENT",
+    value: "10",
+    maxDiscount: null,
+    minSubtotal: null,
+    startsAt: null,
+    expiresAt: null,
+    usageLimit: null,
+    perUserLimit: 1,
+    firstOrderOnly: false,
+    isActive: true,
+    ...overrides,
+  };
+}
+
+const FIRST_ORDER_ON = {
+  firstOrderDiscountEnabled: true,
+  firstOrderDiscountType: "PERCENT",
+  firstOrderDiscountValue: "10",
+  firstOrderDiscountMax: null,
+  firstOrderDiscountMinSubtotal: null,
 };
 
 const mockSupabase = { auth: { getUser: vi.fn() } };
@@ -393,5 +433,194 @@ describe("POST /checkout", () => {
 
     expect(res.status).toBe(201);
     expect(mockPrisma.address.create).toHaveBeenCalled();
+  });
+});
+
+describe("discounts on the quote", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("applies a valid coupon to both payment methods and says which discount was used", async () => {
+    mockAsAuthedUser();
+    mockPrisma.cart.findUnique.mockResolvedValueOnce(cartWith([cartItem()]));
+    mockPrisma.coupon.findUnique.mockResolvedValueOnce(aCoupon());
+
+    const body = await (await getQuote("?state=Lagos&coupon=save10")).json();
+
+    // 10% of 21,000 = 2,100 off the subtotal; shipping is not discounted
+    expect(body.quotes.COD).toEqual({
+      subtotal: 21000,
+      shippingFee: 1500,
+      paymentFee: 0,
+      discount: 2100,
+      total: 20400,
+    });
+    // the 2% card fee is charged on what the customer would otherwise pay: 20,400 -> 408
+    expect(body.quotes.CARD).toMatchObject({ discount: 2100, paymentFee: 408, total: 20808 });
+    expect(body.discounts.COD).toMatchObject({
+      source: "coupon",
+      couponCode: "SAVE10",
+      amount: 2100,
+      couponError: null,
+    });
+    expect(mockPrisma.coupon.findUnique).toHaveBeenCalledWith({ where: { code: "SAVE10" } });
+  });
+
+  it("reports why a bad code was not applied instead of failing the quote", async () => {
+    mockAsAuthedUser();
+    mockPrisma.cart.findUnique.mockResolvedValueOnce(cartWith([cartItem()]));
+
+    const res = await getQuote("?coupon=NOPE");
+    const body = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(body.quotes.COD.discount).toBe(0);
+    expect(body.discounts.COD.source).toBeNull();
+    expect(body.discounts.COD.couponError.reason).toBe("NOT_FOUND");
+  });
+
+  it("applies the first-order discount automatically to a new customer when it is switched on", async () => {
+    mockAsAuthedUser();
+    mockPrisma.cart.findUnique.mockResolvedValueOnce(cartWith([cartItem()]));
+    mockPrisma.storeSettings.findUnique.mockResolvedValueOnce(FIRST_ORDER_ON);
+    mockPrisma.order.count.mockResolvedValueOnce(0);
+
+    const body = await (await getQuote("?state=Lagos")).json();
+
+    expect(body.quotes.COD).toMatchObject({ discount: 2100, total: 20400 });
+    expect(body.discounts.COD).toMatchObject({
+      source: "first_order",
+      label: "First order discount",
+      amount: 2100,
+    });
+  });
+
+  it("does not give the first-order discount to a returning customer", async () => {
+    mockAsAuthedUser();
+    mockPrisma.cart.findUnique.mockResolvedValueOnce(cartWith([cartItem()]));
+    mockPrisma.storeSettings.findUnique.mockResolvedValueOnce(FIRST_ORDER_ON);
+    mockPrisma.order.count.mockResolvedValueOnce(1);
+
+    const body = await (await getQuote()).json();
+
+    expect(body.quotes.COD.discount).toBe(0);
+    expect(body.discounts.COD.source).toBeNull();
+  });
+});
+
+describe("coupons when placing an order", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("charges the discounted total, snapshots the coupon on the order and records the redemption", async () => {
+    mockAsAuthedUser();
+    mockPrisma.cart.findUnique.mockResolvedValueOnce(cartWith([cartItem()]));
+    mockPrisma.coupon.findUnique.mockResolvedValueOnce(aCoupon());
+    mockTx.productVariant.updateMany.mockResolvedValueOnce({ count: 1 });
+    mockTx.order.create.mockResolvedValueOnce(createdOrder({ discount: "2100", totalAmount: "20400" }));
+    mockTx.coupon.findUnique.mockResolvedValueOnce(aCoupon());
+
+    const res = await post({ ...validBody, couponCode: " save10 " });
+
+    expect(res.status).toBe(201);
+    expect(mockTx.order.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          discount: 2100,
+          totalAmount: 20400,
+          couponId: "c1",
+          couponCode: "SAVE10",
+          firstOrderDiscountApplied: false,
+        }),
+      })
+    );
+    expect(mockTx.$queryRaw).toHaveBeenCalled(); // coupon row locked before the limits are re-checked
+    expect(mockTx.couponRedemption.create).toHaveBeenCalledWith({
+      data: { couponId: "c1", userId: "u1", orderId: "o1" },
+    });
+  });
+
+  it("refuses the order when the code does not work, instead of charging full price", async () => {
+    mockAsAuthedUser();
+    mockPrisma.cart.findUnique.mockResolvedValueOnce(cartWith([cartItem()]));
+    mockPrisma.coupon.findUnique.mockResolvedValueOnce(
+      aCoupon({ expiresAt: new Date(Date.now() - 1000) })
+    );
+
+    const res = await post({ ...validBody, couponCode: "SAVE10" });
+    const body = await res.json();
+
+    expect(res.status).toBe(400);
+    expect(body).toMatchObject({ code: "COUPON_INVALID", reason: "EXPIRED" });
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("rolls the order back with a 409 when the last use is taken between the quote and the order", async () => {
+    mockAsAuthedUser();
+    mockPrisma.cart.findUnique.mockResolvedValueOnce(cartWith([cartItem()]));
+    // Looks usable when read before the transaction...
+    mockPrisma.coupon.findUnique.mockResolvedValueOnce(aCoupon({ usageLimit: 1 }));
+    mockTx.productVariant.updateMany.mockResolvedValueOnce({ count: 1 });
+    mockTx.order.create.mockResolvedValueOnce(createdOrder());
+    // ...but inside the transaction the one use is already gone.
+    mockTx.coupon.findUnique.mockResolvedValueOnce(aCoupon({ usageLimit: 1 }));
+    mockTx.couponRedemption.count.mockResolvedValueOnce(1);
+
+    const res = await post({ ...validBody, couponCode: "SAVE10" });
+
+    expect(res.status).toBe(409);
+    expect((await res.json()).reason).toBe("USAGE_LIMIT");
+    expect(mockTx.couponRedemption.create).not.toHaveBeenCalled();
+  });
+
+  it("uses the first-order discount without recording a coupon redemption", async () => {
+    mockAsAuthedUser();
+    mockPrisma.cart.findUnique.mockResolvedValueOnce(cartWith([cartItem()]));
+    mockPrisma.storeSettings.findUnique.mockResolvedValueOnce(FIRST_ORDER_ON);
+    mockPrisma.order.count.mockResolvedValueOnce(0);
+    mockTx.productVariant.updateMany.mockResolvedValueOnce({ count: 1 });
+    mockTx.order.create.mockResolvedValueOnce(createdOrder({ discount: "2100", totalAmount: "20400" }));
+
+    const res = await post(validBody);
+
+    expect(res.status).toBe(201);
+    expect(mockTx.order.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          discount: 2100,
+          couponId: null,
+          couponCode: null,
+          firstOrderDiscountApplied: true,
+        }),
+      })
+    );
+    expect(mockTx.couponRedemption.create).not.toHaveBeenCalled();
+  });
+
+  it("gives back the coupon uses of the customer's older unpaid card orders before cancelling them", async () => {
+    mockAsAuthedUser();
+    mockPrisma.cart.findUnique.mockResolvedValueOnce(cartWith([cartItem()]));
+    mockTx.order.create.mockResolvedValueOnce(
+      createdOrder({ paymentMethod: "CARD", totalAmount: "22950" })
+    );
+    mockTx.payment.create.mockImplementationOnce(async ({ data }: any) => ({ ...data }));
+
+    const res = await post({ ...validBody, paymentMethod: "CARD", checkoutMode: "INLINE" });
+
+    expect(res.status).toBe(201);
+    expect(mockTx.couponRedemption.updateMany).toHaveBeenCalledWith({
+      where: {
+        userId: "u1",
+        releasedAt: null,
+        order: { paymentMethod: "CARD", status: "PENDING_PAYMENT" },
+      },
+      data: { releasedAt: expect.any(Date) },
+    });
+    // released while those orders are still pending, i.e. before they are cancelled
+    expect(mockTx.couponRedemption.updateMany.mock.invocationCallOrder[0]).toBeLessThan(
+      mockTx.order.updateMany.mock.invocationCallOrder[0]
+    );
   });
 });
