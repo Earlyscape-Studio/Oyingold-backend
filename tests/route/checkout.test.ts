@@ -32,9 +32,10 @@ const mockPrisma = {
   user: { findUnique: vi.fn() },
   cart: { findUnique: vi.fn() },
   address: { create: vi.fn() },
-  storeSettings: { findUnique: vi.fn(async () => null) },
+  // Typed as returning anything, so tests can hand back a settings row or a coupon, not just null.
+  storeSettings: { findUnique: vi.fn(async (): Promise<unknown> => null) },
   order: { count: vi.fn(async () => 1) },
-  coupon: { findUnique: vi.fn(async () => null) },
+  coupon: { findUnique: vi.fn(async (): Promise<unknown> => null) },
   couponRedemption: { count: vi.fn(async () => 0) },
   $transaction: vi.fn(async (fn: any) => fn(mockTx)),
 };
